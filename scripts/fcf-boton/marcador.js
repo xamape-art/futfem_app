@@ -38,6 +38,13 @@
   const DIAS_RELEER = 15;
   const HORAS_COPIA = 72;
   const PAUSA_MS = 2000;
+  // 30-11-2026: la FCF cortó con 403 tras ~77 peticiones, todas de preparación
+  // (partidos y clasificación de las 32 ligas), antes de la primera acta. Cada
+  // pulsación las repetía. Ahora el plan se guarda en este navegador unas horas
+  // y las pulsaciones siguientes van directas a las actas.
+  const PLAN_HORAS = 6;
+  const ESPERA_403_H = 2;                  // tras un 403, no volver antes de esto
+  const LS_PLAN = 'femstats_plan_' + TEMPORADA, LS_403 = 'femstats_ultimo_403';
   const BASE = 'https://www.fcf.cat';
   const API = '/api/competition';
 
@@ -51,6 +58,23 @@
   document.body.appendChild(caja);
   const decir = t => { caja.textContent = 'FCF → FemStats\n' + t; };
   const cerrar = () => { window.__fcfFemStats = false; setTimeout(() => caja.remove(), 20000); };
+  // localStorage de fcf.cat: sobrevive entre pulsaciones. Si falla, se sigue sin él.
+  const ls = {
+    get: k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } },
+    set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  };
+  const hora = t => new Date(t).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+
+  const ult403 = ls.get(LS_403);
+  if (ult403 && Date.now() - ult403 < ESPERA_403_H * 36e5) {
+    const hasta = hora(ult403 + ESPERA_403_H * 36e5);
+    if (!confirm(`La FCF cortó con 403 a las ${hora(ult403)}. Mejor esperar hasta las ${hasta}: `
+      + 'insistir antes puede alargar el bloqueo.\n\n¿Pulsar igualmente?')) {
+      decir(`En pausa hasta las ${hasta} (la FCF cortó con 403 a las ${hora(ult403)}).`);
+      cerrar();
+      return;
+    }
+  }
 
   // Igual que slugify() de sync-actas-api.js: con él se casan group_path y labels.
   const slugify = s => (s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/['’.]/g, '')
@@ -111,36 +135,51 @@
       sinConexion = true;
     }
 
-    decir('Temporadas y competiciones…');
-    const etiqueta = `20${TEMPORADA.slice(0, 2)}-20${TEMPORADA.slice(2)}`;
-    const temporada = (await leer('/temporadas')).find(t => t.label === etiqueta);
-    if (!temporada) throw new Error(`La FCF no conoce la temporada ${etiqueta}.`);
-    const comps = await leer(`/competicions?temporada=${temporada.value}&disciplinaId=${DISCIPLINA_FEM}`) || [];
+    // Qué ligas y qué partidos hay. Se lee de la FCF solo si no hay un plan de
+    // menos de PLAN_HORAS en este navegador (o si cambió la lista de ligas).
+    const leerPlan = async () => {
+      decir('Temporadas y competiciones…');
+      const etiqueta = `20${TEMPORADA.slice(0, 2)}-20${TEMPORADA.slice(2)}`;
+      const temporada = (await leer('/temporadas')).find(t => t.label === etiqueta);
+      if (!temporada) throw new Error(`La FCF no conoce la temporada ${etiqueta}.`);
+      const comps = await leer(`/competicions?temporada=${temporada.value}&disciplinaId=${DISCIPLINA_FEM}`) || [];
 
-    const gruposDe = new Map(), grupIds = [], ligaDe = new Map(), sinPublicar = [];
-    for (const [i, liga] of LIGAS.entries()) {
-      decir(`Ligas: ${i + 1} de ${LIGAS.length}`);
-      const [, compSlug, grupSlug] = liga.split('/');
-      const comp = comps.find(c => slugify(c.label) === compSlug);
-      if (!comp) { sinPublicar.push(liga); continue; }
-      if (!gruposDe.has(comp.value)) gruposDe.set(comp.value, await leer(`/grupos?competicioId=${comp.value}`) || []);
-      const grupo = gruposDe.get(comp.value).find(g => slugify(g.label) === grupSlug);
-      if (!grupo) { sinPublicar.push(liga); continue; }
-      grupIds.push(grupo.value);
-      ligaDe.set(grupo.value, liga);
-    }
+      const gruposDe = new Map(), grupIds = [], ligaDe = new Map(), sinPublicar = [];
+      for (const [i, liga] of LIGAS.entries()) {
+        decir(`Ligas: ${i + 1} de ${LIGAS.length}`);
+        const [, compSlug, grupSlug] = liga.split('/');
+        const comp = comps.find(c => slugify(c.label) === compSlug);
+        if (!comp) { sinPublicar.push(liga); continue; }
+        if (!gruposDe.has(comp.value)) gruposDe.set(comp.value, await leer(`/grupos?competicioId=${comp.value}`) || []);
+        const grupo = gruposDe.get(comp.value).find(g => slugify(g.label) === grupSlug);
+        if (!grupo) { sinPublicar.push(liga); continue; }
+        grupIds.push(grupo.value);
+        ligaDe.set(grupo.value, liga);
+      }
 
-    const partidos = [];
-    for (const [i, g] of grupIds.entries()) {
-      decir(`Partidos y clasificación: ${i + 1} de ${grupIds.length}`);
-      // Desde el 26-10-2026 la FCF lo manda como { jornada, partidos: { "1": [...] } };
-      // antes eran las jornadas sueltas. Leyendo el formato viejo salían cero
-      // actas y el marcador acababa en «Guardado» sin traer ninguna.
-      const d = await leer(`/partidos?grupId=${g}`) || {};
-      partidos.push(...Object.values(d.partidos ?? d).flat().filter(p => p && p.CODACTA).map(p => ({ ...p, _grupo: g })));
-      await leer(`/classificacio?grupId=${g}`);
-    }
-    if (grupIds.length && !partidos.length) throw new Error('La FCF ha cambiado el formato de los partidos: no se reconoce ninguno.');
+      const partidos = [];
+      for (const [i, g] of grupIds.entries()) {
+        decir(`Partidos y clasificación: ${i + 1} de ${grupIds.length}`);
+        // Desde el 26-10-2026 la FCF lo manda como { jornada, partidos: { "1": [...] } };
+        // antes eran las jornadas sueltas. Leyendo el formato viejo salían cero
+        // actas y el marcador acababa en «Guardado» sin traer ninguna.
+        const d = await leer(`/partidos?grupId=${g}`) || {};
+        partidos.push(...Object.values(d.partidos ?? d).flat().filter(p => p && p.CODACTA).map(p => ({ ...p, _grupo: g })));
+        await leer(`/classificacio?grupId=${g}`);
+      }
+      if (grupIds.length && !partidos.length) throw new Error('La FCF ha cambiado el formato de los partidos: no se reconoce ninguno.');
+      return {
+        t: Date.now(), ligas: LIGAS.join(), grupIds, sinPublicar, ligaDe: [...ligaDe],
+        partidos: partidos.map(({ CODACTA, CERRADA, COMIENZO1, _grupo }) => ({ CODACTA, CERRADA, COMIENZO1, _grupo })),
+      };
+    };
+    let plan = ls.get(LS_PLAN);
+    if (!plan || plan.ligas !== LIGAS.join() || Date.now() - plan.t > PLAN_HORAS * 36e5) {
+      plan = await leerPlan();
+      ls.set(LS_PLAN, plan);
+    } else decir(`Partidos ya leídos a las ${hora(plan.t)}: directo a las actas.`);
+    const { grupIds, sinPublicar, partidos } = plan;
+    const ligaDe = new Map(plan.ligaDe);
 
     const ahora = Date.now();
     const urlActa = p => `${BASE}${API}/acta?codacta=${p.CODACTA}`;
@@ -196,8 +235,11 @@
   } catch (e) {
     // Lo leído hasta aquí no se pierde.
     try { await subir(true); } catch {}
+    const cortada = /HTTP (403|429)/.test(e.message);
+    if (cortada) ls.set(LS_403, Date.now());
     decir(`❌ ${e.message}` + (subidas ? `\n(${subidas} respuesta(s) ya guardadas)` : '')
-      + (/HTTP 403/.test(e.message) ? '\nLa FCF ha cortado por exceso de peticiones. Espera un buen rato (mejor horas) antes de volver a pulsar.' : ''));
+      + (cortada ? `\nLa FCF ha cortado por exceso de peticiones. No vuelvas a pulsar antes de las ${hora(Date.now() + ESPERA_403_H * 36e5)}.`
+        + (ls.get(LS_PLAN) ? ' La próxima pulsación irá directa a las actas.' : '') : ''));
     cerrar();
   }
 })();
