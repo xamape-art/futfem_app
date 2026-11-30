@@ -197,7 +197,13 @@
       return { jugadoras, tecnicos, cambios, tarjetas };
     };
     const local = equipo(cols[0], 'local'), visitante = equipo(cols[2], 'visitante');
-    if (!local.jugadoras.length || !visitante.jugadoras.length) throw new Error(`acta ${p.CODACTA}: la página del partido no trae las alineaciones`);
+    // Un equipo puede venir «Sense alineació disponible» (p. ej. partido suspendido,
+    // 30-11-2026: acta 4132134): se guarda así y se avisa. Sin ninguna de las dos,
+    // es que la página ha cambiado.
+    if (!local.jugadoras.length && !visitante.jugadoras.length) throw new Error(`acta ${p.CODACTA}: la página del partido no trae las alineaciones`);
+    for (const [lado, eq] of [['local', local], ['visitante', visitante]]) if (!eq.jugadoras.length) avisos.push(`${lado} sin alineación en la página`);
+    const estado = (cols[1].textContent.match(/(SUSPÈS|AJORNAT|ANUL·LAT)/) ?? [])[1];
+    if (estado) avisos.push(`partido ${estado.toLowerCase()}`);
 
     // Goles, en el orden de la lista GOLS.
     const idDe = (eq, nombre, dorsal) => (eq.jugadoras.find(j => j.nombre === nombre && (!dorsal || j.dorsal === dorsal))
@@ -251,7 +257,7 @@
       }
     }
     const [gc, gf] = antes;
-    if (String(gc) !== String(p.GOLES_CASA ?? gc) || String(gf) !== String(p.GOLES_FUERA ?? gf))
+    if (p.GOLES_CASA != null && p.GOLES_FUERA != null && (String(gc) !== String(p.GOLES_CASA) || String(gf) !== String(p.GOLES_FUERA)))
       avisos.push(`goles ${gc}-${gf} en la lista y ${p.GOLES_CASA}-${p.GOLES_FUERA} en el resultado`);
 
     return {
@@ -294,12 +300,22 @@
   };
   // Las actas, desde la página del partido (ver actaDesdePagina): la API da 403.
   const avisosActas = [];
+  let actasBien = 0, actasMal = 0;
   const leerActa = async p => {
     if (!p.MATCH_URL) throw new Error(`acta ${p.CODACTA}: la FCF no da la dirección de su página (MATCH_URL)`);
     await pausa(PAUSA_MS + Math.random() * PAUSA_MS / 2);
     const r = await fetch(`${BASE}/ca${p.MATCH_URL}`);
     if (!r.ok) throw new Error(`/ca${p.MATCH_URL} → HTTP ${r.status}`);
-    const body = actaDesdePagina(await r.text(), p);
+    let body;
+    // Un acta que no se entiende se salta (queda sin guardar y el recuadro lo
+    // dice) en vez de cortar la pulsación; si fallan las tres primeras seguidas,
+    // es que la página ha cambiado y se para.
+    try { body = actaDesdePagina(await r.text(), p); actasBien++; }
+    catch (e) {
+      avisosActas.push(`${p.CODACTA}: ${e.message} (no se guarda)`);
+      if (++actasMal >= 3 && !actasBien) throw new Error(`${actasMal} actas seguidas sin entender: ¿ha cambiado la página del partido? ${e.message}`);
+      return;
+    }
     for (const a of body._avisos) avisosActas.push(`${p.CODACTA}: ${a}`);
     const fila = { url: `${BASE}${API}/acta?codacta=${p.CODACTA}`, body };
     pendientes.push(fila); todas.push(fila);
@@ -410,9 +426,11 @@
     const resto = cola.length - tanda.length;
     const resumen = `${grupIds.length} liga(s), ${tanda.length} acta(s) leídas.`
       + (sinPublicar.length ? `\n${sinPublicar.length} liga(s) aún sin publicar en la FCF.` : '')
-      + (resto ? `\n⏳ Quedan ${resto} acta(s): vuelve a pulsar el marcador.` : '\nYa puede correr el sync.')
+      + (resto ? `\n⏳ Quedan ${resto} acta(s): vuelve a pulsar el marcador.`
+        : actasMal ? `\n⚠️ ${actasMal} acta(s) sin guardar (abajo): el sync de su liga fallará hasta que se arregle.`
+        : '\nYa puede correr el sync.')
       + (incompletas.size ? `\nSin completar (su sync fallará):\n${[...incompletas].map(([l, n]) => `· ${l}: ${n}`).join('\n')}` : '')
-      + (avisosActas.length ? `\n⚠️ ${avisosActas.length} cosa(s) de las actas sin reconocer (se guardan igual):\n`
+      + (avisosActas.length ? `\n⚠️ ${avisosActas.length} aviso(s) de las actas:\n`
         + avisosActas.slice(0, 6).map(a => `· ${a}`).join('\n') + (avisosActas.length > 6 ? '\n· …' : '') : '');
     decir('Guardando en FemStats…');
     await subir(true);
