@@ -103,10 +103,10 @@
   //    datos que la página lleva dentro ("player":{id,nombre,dorsal,titular…}).
   //  · Cambios y tarjetas: los iconos de cada fila (flecha roja = sale, flecha
   //    azul = entra, rectángulo con title «Targeta …»).
-  //  · Goles: de la lista GOLS. El marcador de cada gol dice a quién sube; si la
-  //    goleadora es del otro equipo, es en propia puerta (tipo_gol 102). El
-  //    balón con manchas azules (#82E4FF) es penalti (tipo_gol 101); el normal
-  //    las tiene verdes (#00FF73).
+  //  · Goles: de la lista GOLS. El balón lo dice (leyenda de la propia página):
+  //    manchas verdes #00FF73 normal, azules #82E4FF penalti (tipo_gol 101),
+  //    rojas #F30000 en propia puerta (tipo_gol 102). El marcador de cada gol
+  //    (a quién sube) sirve de comprobación: si no cuadra con el balón, aviso.
   //  · Tarjeta «(Final)» (tras el pitido): minuto 999, como lo daba la API.
   //  · Lo que no se reconoce va a _avisos y se enseña en el recuadro.
   const normNom = s => (s || '').trim().toUpperCase().normalize('NFC').replace(/\s*,\s*/g, ', ').replace(/\s+/g, ' ');
@@ -216,17 +216,39 @@
       const nombreEl = el.querySelector('span[title]');
       const nombre = normNom(nombreEl?.getAttribute('title') || spans.at(-1));
       const dorsal = spans.find(s => /^\d+$/.test(s));
+      const manchas = [...new Set([...el.querySelectorAll('svg circle')].map(c => c.getAttribute('fill')).filter(f => f && f !== '#333333'))];
+      const penalti = manchas.includes('#82E4FF'), propia = manchas.includes('#F30000');
+      if (manchas.some(f => !['#00FF73', '#82E4FF', '#F30000'].includes(f))) avisos.push(`gol ${minuto}' de ${nombre}: balón de un color desconocido (${manchas.join(' ')})`);
+      const otro = l => (l === 'local' ? 'visitante' : l === 'visitante' ? 'local' : null);
+      // El equipo de la goleadora: el que sube, o el contrario si es en propia.
+      const esperado = propia ? otro(sube) : sube;
       const deLocal = idDe(local, nombre, dorsal), deVisit = idDe(visitante, nombre, dorsal);
-      // Si está en las dos plantillas (no debería), manda el equipo al que sube el gol.
-      const lado = deLocal && deVisit ? sube : deLocal ? 'local' : deVisit ? 'visitante' : sube;
+      const lado = deLocal && deVisit ? esperado : deLocal ? 'local' : deVisit ? 'visitante' : esperado;
       const id = (lado === 'local' ? deLocal : deVisit) ?? `nom:${nombre}`;
       if (!sube) avisos.push(`gol ${minuto}' de ${nombre}: no se sabe a qué equipo sube`);
       if (!deLocal && !deVisit) avisos.push(`gol ${minuto}' de ${nombre}: no está en las alineaciones`);
-      const manchas = [...new Set([...el.querySelectorAll('svg circle')].map(c => c.getAttribute('fill')).filter(f => f && f !== '#333333'))];
-      const penalti = manchas.includes('#82E4FF');
-      if (manchas.some(f => f !== '#82E4FF' && f !== '#00FF73')) avisos.push(`gol ${minuto}' de ${nombre}: balón de un color desconocido (${manchas.join(' ')})`);
-      const tipo_gol = sube && lado !== sube ? '102' : penalti ? '101' : '100';
+      if (sube && lado && lado !== esperado) avisos.push(`gol ${minuto}' de ${nombre}: el balón dice ${propia ? 'en propia' : 'a favor'} y el marcador lo contrario; se toma el marcador`);
+      // Manda el marcador (a quién sube); el balón solo si el marcador no lo dice.
+      const tipo_gol = (sube ? lado !== sube : propia) ? '102' : penalti ? '101' : '100';
       goles[lado ?? 'local'].push({ id_jugador: id, tipo_gol, minuto });
+    }
+    // Árbitros: nombre, rol y delegación, como en la API. La página no da los
+    // códigos (CODARBITRO, codigo_delegacion): van a null.
+    const arbitros = [];
+    {
+      let seccion = null;
+      for (const el of cols[1].querySelectorAll('*')) {
+        const t = el.children.length === 0 ? el.textContent.trim() : '';
+        if (/^(GOLS|ÀRBITRES)$/.test(t)) seccion = t;
+        else if (seccion === 'ÀRBITRES' && el.tagName === 'DIV' && el.classList.contains('border-b')) {
+          const [nombre_arbitro, rolTxt, delegacion] = [...el.querySelectorAll('span')].map(s => s.textContent.replace(/\s+/g, ' ').trim());
+          if (!nombre_arbitro) continue;
+          const rol = (rolTxt || '').replace(/^\(|\)$/g, '');
+          const tipo = /principal/i.test(rol) ? '1' : /assistent/i.test(rol) ? '2' : null;
+          arbitros.push({ rol, ORDEN: String(arbitros.length), CODARBITRO: null, delegacion: delegacion ?? null, TIPO_ARBITRO: tipo,
+            nombre_arbitro: normNom(nombre_arbitro), CODTIPO_ARBITRO: tipo, codigo_delegacion: null });
+        }
+      }
     }
     const [gc, gf] = antes;
     if (String(gc) !== String(p.GOLES_CASA ?? gc) || String(gf) !== String(p.GOLES_FUERA ?? gf))
@@ -241,6 +263,7 @@
       sustituciones_equipo_local: local.cambios, sustituciones_equipo_visitante: visitante.cambios,
       tarjetas_equipo_local: local.tarjetas, tarjetas_equipo_visitante: visitante.tarjetas,
       goles_equipo_local: goles.local, goles_equipo_visitante: goles.visitante,
+      arbitros,
       _origen: 'pagina', _avisos: avisos,
     };
   };
