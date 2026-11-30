@@ -10,7 +10,8 @@
  * sync-classificacio.js, para cada liga de LIGAS:
  *   · temporadas, competiciones y grupos (para resolver el grupId)
  *   · partidos y clasificación de cada grupo
- *   · las actas cerradas que no estén guardadas, y las de los últimos
+ *   · las actas cerradas que no estén guardadas (desde el 30-11-2026, de la
+ *     página de cada partido: la API de actas da 403), y las de los últimos
  *     DIAS_RELEER días otra vez si su copia tiene más de HORAS_COPIA horas,
  *     por si la FCF ha corregido alguna
  *
@@ -44,7 +45,7 @@
   // y las pulsaciones siguientes van directas a las actas.
   const PLAN_HORAS = 6;
   const ESPERA_403_H = 2;                  // tras un 403, no volver antes de esto
-  const LS_PLAN = 'femstats_plan_' + TEMPORADA, LS_403 = 'femstats_ultimo_403';
+  const LS_PLAN = 'femstats_plan_v2_' + TEMPORADA, LS_403 = 'femstats_ultimo_403';
   const BASE = 'https://www.fcf.cat';
   const API = '/api/competition';
 
@@ -91,6 +92,160 @@
   };
   const pausa = ms => new Promise(r => setTimeout(r, ms));
 
+  // ── Acta desde la página del partido ──────────────────────────────────────
+  // Desde el 30-11-2026 /api/competition/acta da 403 a todo el mundo (CloudFront,
+  // también desde otra red): la web nueva ya no la usa y pinta el acta en la
+  // propia página /ca/partit/… (MATCH_URL de /partidos). Aquí se lee esa página
+  // y se rehace el JSON con la forma de la API vieja, que es lo que espera
+  // sync-actas-api.js; se guarda con la misma url de siempre (acta?codacta=…).
+  //
+  //  · Jugadoras: del bloque de cada equipo (TITULARS / SUPLENTS); el id, de los
+  //    datos que la página lleva dentro ("player":{id,nombre,dorsal,titular…}).
+  //  · Cambios y tarjetas: los iconos de cada fila (flecha roja = sale, flecha
+  //    azul = entra, rectángulo con title «Targeta …»).
+  //  · Goles: de la lista GOLS. El marcador de cada gol dice a quién sube; si la
+  //    goleadora es del otro equipo, es en propia puerta (tipo_gol 102). El
+  //    balón con manchas azules (#82E4FF) es penalti (tipo_gol 101); el normal
+  //    las tiene verdes (#00FF73).
+  //  · Tarjeta «(Final)» (tras el pitido): minuto 999, como lo daba la API.
+  //  · Lo que no se reconoce va a _avisos y se enseña en el recuadro.
+  const normNom = s => (s || '').trim().toUpperCase().normalize('NFC').replace(/\s*,\s*/g, ', ').replace(/\s+/g, ' ');
+  const actaDesdePagina = (html, p) => {
+    const avisos = [];
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const rejilla = [...doc.querySelectorAll('div')].find(d => d.classList.contains('lg:grid') && d.classList.contains('lg:grid-cols-12'));
+    const cols = rejilla ? [...rejilla.children].filter(c => c.classList.contains('col-span-4')) : [];
+    if (cols.length !== 3) throw new Error(`acta ${p.CODACTA}: la página del partido no tiene el formato esperado`);
+
+    // Datos que la página lleva dentro (flight de Next.js): ids de las jugadoras.
+    let flight = '';
+    for (const m of html.matchAll(/self\.__next_f\.push\((\[[\s\S]*?\])\)<\/script>/g)) {
+      try { const a = JSON.parse(m[1]); if (typeof a[1] === 'string') flight += a[1]; } catch {}
+    }
+    const fichas = new Map();   // `${dorsal}|${nombre}` → {id, nombre, dorsal, titular, capitan}
+    for (const m of flight.matchAll(/"player":(\{[^{}]*\})/g)) {
+      try { const j = JSON.parse(m[1]); fichas.set(`${j.dorsal}|${normNom(j.nombre)}`, j); } catch {}
+    }
+
+    const filas = col => {
+      // Recorre la columna en orden: los títulos marcan la sección de las filas que siguen.
+      let seccion = null; const out = [];
+      for (const el of col.querySelectorAll('*')) {
+        const t = el.children.length === 0 ? el.textContent.trim() : '';
+        if (/^(TITULARS|SUPLENTS|EQUIP TÈCNIC|GOLS|ÀRBITRES)$/.test(t)) seccion = t;
+        else if (el.matches('div.py-2.px-1.border-b')) out.push({ seccion, el });
+      }
+      return out;
+    };
+    const eventos = fila => [...(fila.children[1]?.children ?? [])].map(e => {
+      const minuto = parseInt(e.textContent);
+      const titulo = e.querySelector('[title]')?.getAttribute('title') || e.getAttribute('title') || '';
+      const svg = e.querySelector('svg');
+      let tipo = null;
+      if (/doble|segona/i.test(titulo)) tipo = 'doble';
+      else if (/vermell/i.test(titulo)) tipo = 'roja';
+      else if (/groga/i.test(titulo)) tipo = 'amarilla';
+      else if (svg?.querySelector('circle[fill="#333333"]')) tipo = 'gol';   // balón, de cualquier color
+      else if (svg?.querySelector('[stroke="#E50011"]')) tipo = 'sale';
+      else if (svg?.querySelector('[stroke="#007AFF"]')) tipo = 'entra';
+      return { minuto: Number.isFinite(minuto) ? minuto : null, tipo, crudo: titulo || (svg ? 'icono' : e.textContent.trim()) };
+    });
+
+    const equipo = (col, lado) => {
+      const jugadoras = [], tecnicos = [], cambios = [], tarjetas = [];
+      const entran = [], salen = [];
+      for (const { seccion, el } of filas(col)) {
+        const nombreEl = el.querySelector('span[title]');
+        const nombre = normNom(nombreEl?.getAttribute('title') || nombreEl?.textContent);
+        if (!nombre) continue;
+        const primero = el.querySelector('span')?.textContent.trim() ?? '';
+        let id;
+        if (seccion === 'EQUIP TÈCNIC') {
+          id = `tec:${nombre}`;
+          // Una misma persona puede salir con dos cargos (entrenador y delegado), y
+          // su tarjeta en las dos filas: se cuenta una vez, como en la API.
+          if (tecnicos.some(t => t.id === id)) continue;
+          tecnicos.push({ id, nombre, cargo: primero });
+        } else if (seccion === 'TITULARS' || seccion === 'SUPLENTS') {
+          const f = fichas.get(`${primero}|${nombre}`);
+          id = String(f?.id ?? `nom:${nombre}`);
+          jugadoras.push({ id, nombre: f ? normNom(f.nombre) : nombre, dorsal: primero,
+            titular: seccion === 'TITULARS' ? '1' : '0', capitan: f?.capitan ?? '0' });
+        } else continue;
+        for (const ev of eventos(el)) {
+          if (ev.tipo === 'gol') continue;                 // los goles salen de la lista GOLS
+          if (ev.tipo === 'entra') entran.push({ id, minuto: ev.minuto });
+          else if (ev.tipo === 'sale') salen.push({ id, minuto: ev.minuto });
+          // Como la API vieja (comprobado con 22 actas guardadas): dos amarillas son
+          // dos tarjetas '100' sin segunda_amarilla, y una tarjeta «(Final)» va al 999.
+          else if (ev.tipo === 'amarilla') tarjetas.push({ id_jugador: id, tipo_tarjeta: '100', minuto: String(ev.minuto ?? 999), segunda_amarilla: null });
+          else if (ev.tipo === 'doble') tarjetas.push({ id_jugador: id, tipo_tarjeta: '100', minuto: String(ev.minuto ?? 999), segunda_amarilla: '1' });
+          else if (ev.tipo === 'roja') tarjetas.push({ id_jugador: id, tipo_tarjeta: '101', minuto: String(ev.minuto ?? 999), segunda_amarilla: null });
+          else avisos.push(`${lado}: ${nombre} ${ev.minuto ?? '?'}' «${ev.crudo}» sin reconocer`);
+        }
+      }
+      // Cada cambio, emparejado por minuto (sync-actas-api.js solo mira quién entra y quién sale).
+      entran.sort((a, b) => (a.minuto ?? 999) - (b.minuto ?? 999));
+      salen.sort((a, b) => (a.minuto ?? 999) - (b.minuto ?? 999));
+      const libres = [...salen];
+      for (const e of entran) {
+        const i = libres.findIndex(s => s.minuto === e.minuto);
+        const s = i >= 0 ? libres.splice(i, 1)[0] : null;
+        cambios.push({ id_jugador_entra: e.id, id_jugador_sale: s?.id ?? null, minuto: String(e.minuto ?? '') });
+      }
+      for (const s of libres) cambios.push({ id_jugador_entra: null, id_jugador_sale: s.id, minuto: String(s.minuto ?? '') });
+      return { jugadoras, tecnicos, cambios, tarjetas };
+    };
+    const local = equipo(cols[0], 'local'), visitante = equipo(cols[2], 'visitante');
+    if (!local.jugadoras.length || !visitante.jugadoras.length) throw new Error(`acta ${p.CODACTA}: la página del partido no trae las alineaciones`);
+
+    // Goles, en el orden de la lista GOLS.
+    const idDe = (eq, nombre, dorsal) => (eq.jugadoras.find(j => j.nombre === nombre && (!dorsal || j.dorsal === dorsal))
+      ?? eq.jugadoras.find(j => j.nombre === nombre))?.id;
+    const goles = { local: [], visitante: [] };
+    let antes = [0, 0];
+    for (const { seccion, el } of filas(cols[1])) {
+      if (seccion !== 'GOLS') continue;
+      const spans = [...el.querySelectorAll('span')].map(s => s.textContent.replace(/\s+/g, ' ').trim());
+      const marcador = spans[0]?.match(/^(\d+)\s*-\s*(\d+)$/);
+      if (!marcador) continue;
+      const ahora = [+marcador[1], +marcador[2]];
+      const sube = ahora[0] > antes[0] ? 'local' : ahora[1] > antes[1] ? 'visitante' : null;
+      antes = ahora;
+      const minuto = (el.textContent.match(/\((\d+)\s*'/) ?? [])[1] ?? '';
+      const nombreEl = el.querySelector('span[title]');
+      const nombre = normNom(nombreEl?.getAttribute('title') || spans.at(-1));
+      const dorsal = spans.find(s => /^\d+$/.test(s));
+      const deLocal = idDe(local, nombre, dorsal), deVisit = idDe(visitante, nombre, dorsal);
+      // Si está en las dos plantillas (no debería), manda el equipo al que sube el gol.
+      const lado = deLocal && deVisit ? sube : deLocal ? 'local' : deVisit ? 'visitante' : sube;
+      const id = (lado === 'local' ? deLocal : deVisit) ?? `nom:${nombre}`;
+      if (!sube) avisos.push(`gol ${minuto}' de ${nombre}: no se sabe a qué equipo sube`);
+      if (!deLocal && !deVisit) avisos.push(`gol ${minuto}' de ${nombre}: no está en las alineaciones`);
+      const manchas = [...new Set([...el.querySelectorAll('svg circle')].map(c => c.getAttribute('fill')).filter(f => f && f !== '#333333'))];
+      const penalti = manchas.includes('#82E4FF');
+      if (manchas.some(f => f !== '#82E4FF' && f !== '#00FF73')) avisos.push(`gol ${minuto}' de ${nombre}: balón de un color desconocido (${manchas.join(' ')})`);
+      const tipo_gol = sube && lado !== sube ? '102' : penalti ? '101' : '100';
+      goles[lado ?? 'local'].push({ id_jugador: id, tipo_gol, minuto });
+    }
+    const [gc, gf] = antes;
+    if (String(gc) !== String(p.GOLES_CASA ?? gc) || String(gf) !== String(p.GOLES_FUERA ?? gf))
+      avisos.push(`goles ${gc}-${gf} en la lista y ${p.GOLES_CASA}-${p.GOLES_FUERA} en el resultado`);
+
+    return {
+      CODACTA: String(p.CODACTA),
+      CODEQUIPO_CASA: String(p.CODEQUIPO_CASA), CODEQUIPO_FUERA: String(p.CODEQUIPO_FUERA),
+      equipo_local: { NOMBRE_EQUIPO: p.NOMBRE_CASA }, equipo_visitante: { NOMBRE_EQUIPO: p.NOMBRE_FUERA },
+      jugadores_equipo_local: local.jugadoras, jugadores_equipo_visitante: visitante.jugadoras,
+      tecnicos_equipo_local: local.tecnicos, tecnicos_equipo_visitante: visitante.tecnicos,
+      sustituciones_equipo_local: local.cambios, sustituciones_equipo_visitante: visitante.cambios,
+      tarjetas_equipo_local: local.tarjetas, tarjetas_equipo_visitante: visitante.tarjetas,
+      goles_equipo_local: goles.local, goles_equipo_visitante: goles.visitante,
+      _origen: 'pagina', _avisos: avisos,
+    };
+  };
+
+
   let sinConexion = false, subidas = 0;
   const pendientes = [], todas = [];
   // Sube a trozos de 10 (un acta pesa decenas de KB). Sin conexión, todo va al archivo.
@@ -113,6 +268,19 @@
     pendientes.push(fila); todas.push(fila);
     await subir();
     return body;
+  };
+  // Las actas, desde la página del partido (ver actaDesdePagina): la API da 403.
+  const avisosActas = [];
+  const leerActa = async p => {
+    if (!p.MATCH_URL) throw new Error(`acta ${p.CODACTA}: la FCF no da la dirección de su página (MATCH_URL)`);
+    await pausa(PAUSA_MS + Math.random() * PAUSA_MS / 2);
+    const r = await fetch(`${BASE}/ca${p.MATCH_URL}`);
+    if (!r.ok) throw new Error(`/ca${p.MATCH_URL} → HTTP ${r.status}`);
+    const body = actaDesdePagina(await r.text(), p);
+    for (const a of body._avisos) avisosActas.push(`${p.CODACTA}: ${a}`);
+    const fila = { url: `${BASE}${API}/acta?codacta=${p.CODACTA}`, body };
+    pendientes.push(fila); todas.push(fila);
+    await subir();
   };
 
   try {
@@ -170,7 +338,10 @@
       if (grupIds.length && !partidos.length) throw new Error('La FCF ha cambiado el formato de los partidos: no se reconoce ninguno.');
       return {
         t: Date.now(), ligas: LIGAS.join(), grupIds, sinPublicar, ligaDe: [...ligaDe],
-        partidos: partidos.map(({ CODACTA, CERRADA, COMIENZO1, _grupo }) => ({ CODACTA, CERRADA, COMIENZO1, _grupo })),
+        // Lo que hace falta para leer y rehacer cada acta (MATCH_URL, equipos, resultado).
+        partidos: partidos.map(({ CODACTA, CERRADA, COMIENZO1, MATCH_URL, CODEQUIPO_CASA, CODEQUIPO_FUERA,
+          NOMBRE_CASA, NOMBRE_FUERA, GOLES_CASA, GOLES_FUERA, _grupo }) => ({ CODACTA, CERRADA, COMIENZO1, MATCH_URL,
+          CODEQUIPO_CASA, CODEQUIPO_FUERA, NOMBRE_CASA, NOMBRE_FUERA, GOLES_CASA, GOLES_FUERA, _grupo })),
       };
     };
     let plan = ls.get(LS_PLAN);
@@ -210,14 +381,16 @@
     }
     for (const [i, p] of tanda.entries()) {
       decir(`Actas: ${i + 1} de ${tanda.length}` + (cola.length > tanda.length ? ` (quedan ${cola.length - tanda.length} para otra pulsación)` : ''));
-      await leer(`/acta?codacta=${p.CODACTA}`);
+      await leerActa(p);
     }
 
     const resto = cola.length - tanda.length;
     const resumen = `${grupIds.length} liga(s), ${tanda.length} acta(s) leídas.`
       + (sinPublicar.length ? `\n${sinPublicar.length} liga(s) aún sin publicar en la FCF.` : '')
       + (resto ? `\n⏳ Quedan ${resto} acta(s): vuelve a pulsar el marcador.` : '\nYa puede correr el sync.')
-      + (incompletas.size ? `\nSin completar (su sync fallará):\n${[...incompletas].map(([l, n]) => `· ${l}: ${n}`).join('\n')}` : '');
+      + (incompletas.size ? `\nSin completar (su sync fallará):\n${[...incompletas].map(([l, n]) => `· ${l}: ${n}`).join('\n')}` : '')
+      + (avisosActas.length ? `\n⚠️ ${avisosActas.length} cosa(s) de las actas sin reconocer (se guardan igual):\n`
+        + avisosActas.slice(0, 6).map(a => `· ${a}`).join('\n') + (avisosActas.length > 6 ? '\n· …' : '') : '');
     decir('Guardando en FemStats…');
     await subir(true);
     if (!sinConexion) {
