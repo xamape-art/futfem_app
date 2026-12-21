@@ -46,6 +46,9 @@
   const PLAN_HORAS = 6;
   const ESPERA_403_H = 2;                  // tras un 403, no volver antes de esto
   const LS_PLAN = 'femstats_plan_v2_' + TEMPORADA, LS_403 = 'femstats_ultimo_403';
+  // Actas de partidos suspendidos: se releen en cada pulsación (si su copia tiene
+  // más de HORAS_COPIA) aunque pasen de DIAS_RELEER, por si el partido se reanuda.
+  const LS_SUSP = 'femstats_suspendidas_' + TEMPORADA;
   const BASE = 'https://www.fcf.cat';
   const API = '/api/competition';
 
@@ -199,10 +202,13 @@
     const local = equipo(cols[0], 'local'), visitante = equipo(cols[2], 'visitante');
     // Un equipo puede venir «Sense alineació disponible» (p. ej. partido suspendido,
     // 30-11-2026: acta 4132134): se guarda así y se avisa. Sin ninguna de las dos,
-    // es que la página ha cambiado.
-    if (!local.jugadoras.length && !visitante.jugadoras.length) throw new Error(`acta ${p.CODACTA}: la página del partido no trae las alineaciones`);
-    for (const [lado, eq] of [['local', local], ['visitante', visitante]]) if (!eq.jugadoras.length) avisos.push(`${lado} sin alineación en la página`);
+    // es que la página ha cambiado… salvo que ponga SUSPÈS: la FCF da por cerrada el
+    // acta de un partido suspendido aunque no tenga alineaciones (21-12-2026: actas
+    // 4246506 y 4250860). Se guarda vacía; si no, el sync de su liga no escribe nada.
     const estado = (cols[1].textContent.match(/(SUSPÈS|AJORNAT|ANUL·LAT)/) ?? [])[1];
+    const suspendida = estado === 'SUSPÈS';
+    if (!local.jugadoras.length && !visitante.jugadoras.length && !suspendida) throw new Error(`acta ${p.CODACTA}: la página del partido no trae las alineaciones`);
+    for (const [lado, eq] of [['local', local], ['visitante', visitante]]) if (!eq.jugadoras.length) avisos.push(`${lado} sin alineación en la página`);
     if (estado) avisos.push(`partido ${estado.toLowerCase()}`);
 
     // Goles, en el orden de la lista GOLS.
@@ -270,7 +276,7 @@
       tarjetas_equipo_local: local.tarjetas, tarjetas_equipo_visitante: visitante.tarjetas,
       goles_equipo_local: goles.local, goles_equipo_visitante: goles.visitante,
       arbitros,
-      _origen: 'pagina', _avisos: avisos,
+      _origen: 'pagina', _suspendida: suspendida, _avisos: avisos,
     };
   };
 
@@ -316,6 +322,9 @@
       if (++actasMal >= 3 && !actasBien) throw new Error(`${actasMal} actas seguidas sin entender: ¿ha cambiado la página del partido? ${e.message}`);
       return;
     }
+    const susp = new Set(ls.get(LS_SUSP) ?? []);
+    if (body._suspendida) susp.add(body.CODACTA); else susp.delete(body.CODACTA);
+    ls.set(LS_SUSP, [...susp]);
     for (const a of body._avisos) avisosActas.push(`${p.CODACTA}: ${a}`);
     const fila = { url: `${BASE}${API}/acta?codacta=${p.CODACTA}`, body };
     pendientes.push(fila); todas.push(fila);
@@ -393,12 +402,13 @@
 
     const ahora = Date.now();
     const urlActa = p => `${BASE}${API}/acta?codacta=${p.CODACTA}`;
-    const faltan = [], releer = [];
+    const faltan = [], releer = [], suspendidas = new Set(ls.get(LS_SUSP) ?? []);
     for (const p of partidos) {
       if (String(p.CERRADA) !== '1' || !p.CODACTA) continue;
       const copia = guardadas.get(urlActa(p));
       if (copia === undefined) faltan.push(p);
-      else if (Date.parse(String(p.COMIENZO1).replace(' ', 'T')) >= ahora - DIAS_RELEER * 864e5
+      else if ((suspendidas.has(String(p.CODACTA))
+        || Date.parse(String(p.COMIENZO1).replace(' ', 'T')) >= ahora - DIAS_RELEER * 864e5)
         && copia < ahora - HORAS_COPIA * 36e5) releer.push(p);
     }
     // Primero las que faltan: sin ellas el sync de esa liga no escribe. Van por
